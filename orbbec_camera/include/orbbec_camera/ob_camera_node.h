@@ -61,6 +61,7 @@
 #include "orbbec_camera_msgs/msg/extrinsics.hpp"
 #include "orbbec_camera_msgs/msg/metadata.hpp"
 #include "orbbec_camera_msgs/msg/imu_info.hpp"
+#include "orbbec_camera_msgs/msg/rgbd.hpp"
 #include "orbbec_camera_msgs/srv/get_int32.hpp"
 #include "orbbec_camera_msgs/srv/get_string.hpp"
 #include "orbbec_camera_msgs/srv/set_int32.hpp"
@@ -163,6 +164,10 @@ using SetUserCalibParams = orbbec_camera_msgs::srv::SetUserCalibParams;
 using GetUserCalibParams = orbbec_camera_msgs::srv::GetUserCalibParams;
 using DepthFilterState = orbbec_camera_msgs::msg::DepthFilterState;
 using DepthFiltersStatus = orbbec_camera_msgs::msg::DepthFiltersStatus;
+using RGBD = orbbec_camera_msgs::msg::RGBD;
+
+RGBD::UniquePtr makeRGBD(const sensor_msgs::msg::CameraInfo& color_info, const cv::Mat& color,
+                         const std::string& color_encoding, const ob::DepthFrame& aligned_depth);
 
 typedef std::pair<ob_stream_type, int> stream_index_pair;
 
@@ -630,12 +635,14 @@ class OBCameraNode {
 
   bool isColorFrameDecodeRequired(const std::shared_ptr<ob::Frame>& frame) const;
 
-  bool decodeColorFrameToBuffer(const std::shared_ptr<ob::Frame>& frame, uint8_t* buffer);
+  bool decodeColorFrameToBuffer(const std::shared_ptr<ob::Frame>& frame, uint8_t* buffer,
+                                bool rgbd_requested = false);
 
   std::shared_ptr<ob::Frame> decodeIRMJPGFrame(const std::shared_ptr<ob::Frame>& frame);
 
   void onNewFrameCallback(const std::shared_ptr<ob::Frame>& frame,
-                          const stream_index_pair& stream_index);
+                          const stream_index_pair& stream_index,
+                          const std::shared_ptr<ob::DepthFrame>& rgbd_depth = nullptr);
 
   void logFrameInfoOnce(const stream_index_pair& stream_index,
                         const std::shared_ptr<ob::VideoFrame>& video_frame);
@@ -747,6 +754,8 @@ class OBCameraNode {
   std::map<stream_index_pair, std::string> depth_aligned_frame_id_;
   std::string camera_link_frame_id_;
   bool depth_registration_ = false;
+  bool enable_rgbd_ = false;
+  rclcpp::Publisher<RGBD>::SharedPtr rgbd_pub_;
   std::map<stream_index_pair, std::string> image_qos_;
   std::map<stream_index_pair, std::string> image_qos_history_;
   std::map<stream_index_pair, int> image_qos_depth_;
@@ -986,6 +995,7 @@ class OBCameraNode {
   struct QueuedColorFrame {
     std::shared_ptr<ob::FrameSet> frame_set;
     std::chrono::steady_clock::time_point enqueue_time;
+    std::shared_ptr<ob::DepthFrame> rgbd_depth;
   };
   struct ColorQueueStats {
     size_t max_queue_size = 0;
@@ -1004,7 +1014,8 @@ class OBCameraNode {
   void enqueueColorFrame(ColorFrameQueue& queue, std::mutex& mutex,
                          std::condition_variable& condition_variable, ColorQueueStats& stats,
                          int capacity_frames, const std::shared_ptr<ob::FrameSet>& frame_set,
-                         const char* queue_name);
+                         const char* queue_name,
+                         std::shared_ptr<ob::DepthFrame> rgbd_depth = nullptr);
   ColorQueueStatsSnapshot getColorQueueStats(ColorFrameQueue& queue, std::mutex& mutex,
                                              ColorQueueStats& stats, int capacity_frames,
                                              bool reset);

@@ -849,6 +849,11 @@ void OBCameraNode::setImageRegistrationModeCallback(
 
   std::lock_guard<decltype(device_lock_)> lock(device_lock_);
 
+  if (enable_rgbd_ && (mode == "OFF" || mode == "SW_C2D")) {
+    response->success = false;
+    response->message = "enable_rgbd requires HW_D2C or SW_D2C";
+    return;
+  }
   if (mode != "OFF" && (!enable_stream_[COLOR] || !enable_stream_[DEPTH])) {
     response->success = false;
     response->message =

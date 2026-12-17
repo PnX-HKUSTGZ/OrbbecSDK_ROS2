@@ -4111,7 +4111,8 @@ void OBCameraNode::enqueueColorFrame(ColorFrameQueue &queue, std::mutex &mutex,
                                      std::condition_variable &condition_variable,
                                      ColorQueueStats &stats, int capacity_frames,
                                      const std::shared_ptr<ob::FrameSet> &frame_set,
-                                     const char *queue_name) {
+                                     const char *queue_name,
+                                     std::shared_ptr<ob::DepthFrame> rgbd_depth) {
   uint64_t overflow_count = 0;
   {
     std::lock_guard<std::mutex> lock(mutex);
@@ -4123,7 +4124,7 @@ void OBCameraNode::enqueueColorFrame(ColorFrameQueue &queue, std::mutex &mutex,
       queue.pop();
       overflow_count = ++stats.overflow_count;
     }
-    queue.push(QueuedColorFrame{frame_set, now});
+    queue.push(QueuedColorFrame{frame_set, now, std::move(rgbd_depth)});
     stats.max_queue_size = std::max(stats.max_queue_size, queue.size());
   }
   condition_variable.notify_one();
@@ -4356,6 +4357,9 @@ void OBCameraNode::startStreams() {
     pipeline_.reset();
   }
   pipeline_ = std::make_unique<ob::Pipeline>(device_);
+  if (enable_rgbd_) {
+    pipeline_->enableFrameSync();
+  }
 
   try {
     setupPipelineConfig();
@@ -4387,12 +4391,12 @@ void OBCameraNode::startStreams() {
     rightColorFrameThread_ =
         std::make_shared<std::thread>([this]() { onNewRightColorFrameCallback(); });
   }
-  if (enable_frame_sync_) {
-    RCLCPP_INFO_STREAM(logger_, "Enable frame sync");
-    TRY_EXECUTE_BLOCK(pipeline_->enableFrameSync());
-  } else {
+  if (!enable_frame_sync_) {
     RCLCPP_INFO_STREAM(logger_, "Disable frame sync");
     TRY_EXECUTE_BLOCK(pipeline_->disableFrameSync());
+  } else if (!enable_rgbd_) {
+    RCLCPP_INFO_STREAM(logger_, "Enable frame sync");
+    TRY_EXECUTE_BLOCK(pipeline_->enableFrameSync());
   }
   std::this_thread::sleep_for(std::chrono::milliseconds(1000));
   // set interleave mode
@@ -4821,6 +4825,7 @@ void OBCameraNode::getParameters() {
   setAndGetNodeParameter<bool>(publish_tf_, "publish_tf", true);
   setAndGetNodeParameter<double>(tf_publish_rate_, "tf_publish_rate", 0.0);
   setAndGetNodeParameter<bool>(depth_registration_, "depth_registration", false);
+  setAndGetNodeParameter<bool>(enable_rgbd_, "enable_rgbd", false);
   bool enable_enhanced_depth = false;
   setAndGetNodeParameter<bool>(enable_enhanced_depth, "enable_enhanced_depth", false);
   enable_enhanced_depth_.store(enable_enhanced_depth);
@@ -5213,6 +5218,13 @@ void OBCameraNode::setupTopics() {
     syncConfigJsonFilterSettings(left_ir_filter_list_, "left_ir");
     syncConfigJsonFilterSettings(right_ir_filter_list_, "right_ir");
     setupProfiles();
+    if (enable_rgbd_ && (!enable_stream_[COLOR] || !enable_stream_[DEPTH] || !enable_frame_sync_ ||
+                         !depth_registration_ || align_target_stream_ != OB_STREAM_COLOR ||
+                         frame_aggregate_mode_ == "disable")) {
+      throw StreamConfigurationError(
+          "enable_rgbd requires enable_color, enable_depth, enable_frame_sync, depth_registration, "
+          "align_target_stream=COLOR and frame_aggregate_mode other than disable");
+    }
     if (enable_enhanced_depth_.load()) {
       std::string message;
       if (!ensureEnhancedDepthFilter(message)) {
@@ -5907,6 +5919,12 @@ rmw_qos_profile_t OBCameraNode::getImageQosProfile(const stream_index_pair &stre
 void OBCameraNode::setupPublishers() {
   using PointCloud2 = sensor_msgs::msg::PointCloud2;
   using CameraInfo = sensor_msgs::msg::CameraInfo;
+  if (enable_rgbd_) {
+    const auto qos = getImageQosProfile(COLOR);
+    rgbd_pub_ = node_->create_publisher<RGBD>(
+        "rgbd", rclcpp::QoS(rclcpp::QoSInitialization::from_rmw(qos), qos));
+    registerStreamStatus("rgbd", [this]() { return rgbd_pub_->get_subscription_count(); });
+  }
   auto point_cloud_qos_profile = getRMWQosProfileFromString(point_cloud_qos_);
   if (use_intra_process_) {
     point_cloud_qos_profile = rmw_qos_profile_default;
@@ -6950,9 +6968,13 @@ void OBCameraNode::onNewFrameSetCallback(std::shared_ptr<ob::FrameSet> frame_set
     }
 
     if (enable_stream_[COLOR] && color_frame) {
+      std::shared_ptr<ob::DepthFrame> rgbd_depth;
+      if (rgbd_pub_ && depth_frame && rgbd_pub_->get_subscription_count() > 0) {
+        rgbd_depth = depth_frame->as<ob::DepthFrame>();
+      }
       enqueueColorFrame(color_frame_queue_, color_frame_queue_lock_, color_frame_queue_cv_,
                         color_frame_queue_stats_, color_frame_queue_max_frames_, frame_set,
-                        "color");
+                        "color", std::move(rgbd_depth));
     } else {
       publishPointCloud(frame_set);
     }
@@ -7017,7 +7039,7 @@ void OBCameraNode::logFrameInfoOnce(const stream_index_pair &stream_index,
 void OBCameraNode::onNewColorFrameCallback() {
   while (enable_stream_[COLOR] && rclcpp::ok() && is_running_.load() &&
          !stop_color_frame_threads_.load()) {
-    std::shared_ptr<ob::FrameSet> frameSet;
+    QueuedColorFrame queued;
     {
       std::unique_lock<std::mutex> lock(color_frame_queue_lock_);
       color_frame_queue_cv_.wait(lock, [this]() {
@@ -7028,9 +7050,8 @@ void OBCameraNode::onNewColorFrameCallback() {
       if (!rclcpp::ok() || !is_running_.load() || stop_color_frame_threads_.load()) {
         break;
       }
-      const auto queued = color_frame_queue_.front();
+      queued = std::move(color_frame_queue_.front());
       color_frame_queue_.pop();
-      frameSet = queued.frame_set;
       color_frame_queue_stats_.max_queue_wait_ms =
           std::max(color_frame_queue_stats_.max_queue_wait_ms,
                    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() -
@@ -7039,9 +7060,11 @@ void OBCameraNode::onNewColorFrameCallback() {
     }
 
     try {
-      is_color_frame_decoded_ = decodeColorFrameToBuffer(frameSet->colorFrame(), rgb_buffer_);
-      onNewFrameCallback(frameSet->colorFrame(), COLOR);
-      publishPointCloud(frameSet);
+      const auto color = queued.frame_set->colorFrame();
+      is_color_frame_decoded_ =
+          decodeColorFrameToBuffer(color, rgb_buffer_, queued.rgbd_depth != nullptr);
+      onNewFrameCallback(color, COLOR, queued.rgbd_depth);
+      publishPointCloud(queued.frame_set);
     } catch (const std::exception &e) {
       if (!rclcpp::ok() || !is_running_.load() || stop_color_frame_threads_.load()) {
         break;
@@ -7209,7 +7232,7 @@ bool OBCameraNode::isColorFrameDecodeRequired(const std::shared_ptr<ob::Frame> &
 }
 
 bool OBCameraNode::decodeColorFrameToBuffer(const std::shared_ptr<ob::Frame> &frame,
-                                            uint8_t *buffer) {
+                                            uint8_t *buffer, bool rgbd_requested) {
   if (frame == nullptr) {
     return false;
   }
@@ -7251,7 +7274,7 @@ bool OBCameraNode::decodeColorFrameToBuffer(const std::shared_ptr<ob::Frame> &fr
     has_subscriber = true;
   }
 
-  if (!has_subscriber) {
+  if (!has_subscriber && !rgbd_requested) {
     return false;
   }
 
@@ -7356,8 +7379,36 @@ std::shared_ptr<ob::Frame> OBCameraNode::decodeIRMJPGFrame(
   return frame;
 }
 
+RGBD::UniquePtr makeRGBD(const sensor_msgs::msg::CameraInfo &color_info, const cv::Mat &color,
+                         const std::string &color_encoding, const ob::DepthFrame &aligned_depth) {
+  const auto pixel_type = aligned_depth.getPixelType();
+  if (pixel_type == OB_PIXEL_DISPARITY || pixel_type == OB_PIXEL_RAW_PHASE ||
+      aligned_depth.getWidth() != color_info.width || aligned_depth.getHeight() != color_info.height) {
+    return nullptr;
+  }
+
+  auto msg = std::make_unique<RGBD>();
+  msg->header = color_info.header;
+  msg->rgb_camera_info = color_info;
+  msg->depth_camera_info = color_info;
+
+  auto rgb = std::make_shared<cv_bridge::CvImage>(msg->header, color_encoding, color);
+  if (color_encoding != sensor_msgs::image_encodings::RGB8) {
+    rgb = cv_bridge::cvtColor(rgb, sensor_msgs::image_encodings::RGB8);
+  }
+  rgb->toImageMsg(msg->rgb);
+  const auto format = aligned_depth.getFormat();
+  const int type = format == OB_FORMAT_Y8 || format == OB_FORMAT_GRAY ? CV_8UC1 : CV_16UC1;
+  const cv::Mat raw_depth(color.size(), type, aligned_depth.getData());
+  cv_bridge::CvImage depth(msg->header, sensor_msgs::image_encodings::TYPE_16UC1);
+  raw_depth.convertTo(depth.image, CV_16UC1, aligned_depth.getValueScale());
+  depth.toImageMsg(msg->depth);
+  return msg;
+}
+
 void OBCameraNode::onNewFrameCallback(const std::shared_ptr<ob::Frame> &frame,
-                                      const stream_index_pair &stream_index) {
+                                      const stream_index_pair &stream_index,
+                                      const std::shared_ptr<ob::DepthFrame> &rgbd_depth) {
   if (!rclcpp::ok() || !is_running_.load() || frame == nullptr) {
     return;
   }
@@ -7381,8 +7432,8 @@ void OBCameraNode::onNewFrameCallback(const std::shared_ptr<ob::Frame> &frame,
   const bool has_compressed_image_subscriber =
       hasPassthroughCompressedImageSubscriber(stream_index);
   const bool has_image_transport_subscriber = uses_image_transport && has_image_subscriber;
-  bool has_subscriber =
-      has_image_subscriber || has_compressed_image_subscriber || save_images_[stream_index];
+  bool has_subscriber = rgbd_depth || has_image_subscriber || has_compressed_image_subscriber ||
+                        save_images_[stream_index];
   has_subscriber =
       has_subscriber || camera_info_publishers_[stream_index]->get_subscription_count() > 0;
   has_subscriber =
@@ -7499,7 +7550,9 @@ void OBCameraNode::onNewFrameCallback(const std::shared_ptr<ob::Frame> &frame,
     publishCompressedColorImage(frame, stream_index, timestamp, frame_id);
   }
 
-  if (!has_raw_image_subscriber && !save_images_[stream_index] && !has_image_transport_subscriber) {
+  const bool need_image =
+      has_raw_image_subscriber || has_image_transport_subscriber || save_images_[stream_index];
+  if (!rgbd_depth && !need_image) {
     CHECK(camera_info_publishers_.count(stream_index) > 0);
     camera_info_publishers_[stream_index]->publish(camera_info);
     publishMetadata(frame, stream_index, camera_info.header);
@@ -7511,7 +7564,7 @@ void OBCameraNode::onNewFrameCallback(const std::shared_ptr<ob::Frame> &frame,
   if (image.empty() || image.cols != width || image.rows != height) {
     image.create(height, width, image_format_[stream_index]);
   }
-  if (isColorFrameDecodeRequired(frame) && (has_image_subscriber || save_images_[stream_index])) {
+  if (isColorFrameDecodeRequired(frame)) {
     if (frame->getType() == OB_FRAME_COLOR && !is_color_frame_decoded_) {
       RCLCPP_ERROR(logger_, "color frame is not decoded");
       record_image_publish_skipped();
@@ -7542,6 +7595,18 @@ void OBCameraNode::onNewFrameCallback(const std::shared_ptr<ob::Frame> &frame,
   camera_info_publishers_[stream_index]->publish(camera_info);
   publishMetadata(frame, stream_index, camera_info.header);
 
+  if (rgbd_depth) {
+    auto msg = makeRGBD(camera_info, image, encoding_[COLOR], *rgbd_depth);
+    if (msg) {
+      recordStreamStatus("rgbd", msg->header.stamp);
+      rgbd_pub_->publish(std::move(msg));
+    }
+  }
+  if (!need_image) {
+    record_image_publish_skipped();
+    return;
+  }
+
   cv::Mat raw_image = image;
   cv::Mat image_to_publish = image;
   std::string image_encoding = encoding_[stream_index];
@@ -7560,44 +7625,39 @@ void OBCameraNode::onNewFrameCallback(const std::shared_ptr<ob::Frame> &frame,
       }
     }
   }
-  if (!has_raw_image_subscriber && !save_images_[stream_index] && !has_image_transport_subscriber) {
+  CHECK(image_publishers_.count(stream_index) > 0);
+  sensor_msgs::msg::Image::UniquePtr image_msg(new sensor_msgs::msg::Image());
+  cv_bridge::CvImage(std_msgs::msg::Header(), image_encoding, image_to_publish)
+      .toImageMsg(*image_msg);
+  CHECK_NOTNULL(image_msg.get());
+  image_msg->header.stamp = timestamp;
+  image_msg->is_bigendian = false;
+  image_msg->step = image_step;
+  image_msg->header.frame_id = frame_id;
+  saveImageToFile(stream_index, raw_image, image_to_publish, *image_msg, frame);
+  if (!has_raw_image_subscriber && !has_image_transport_subscriber) {
+    record_image_publish_skipped();
     return;
   }
-  CHECK(image_publishers_.count(stream_index) > 0);
-  if (has_raw_image_subscriber || has_image_transport_subscriber || save_images_[stream_index]) {
-    sensor_msgs::msg::Image::UniquePtr image_msg(new sensor_msgs::msg::Image());
-    cv_bridge::CvImage(std_msgs::msg::Header(), image_encoding, image_to_publish)
-        .toImageMsg(*image_msg);
-    CHECK_NOTNULL(image_msg.get());
-    image_msg->header.stamp = timestamp;
-    image_msg->is_bigendian = false;
-    image_msg->step = image_step;
-    image_msg->header.frame_id = frame_id;
-    saveImageToFile(stream_index, raw_image, image_to_publish, *image_msg, frame);
-    if (!has_raw_image_subscriber && !has_image_transport_subscriber) {
-      record_image_publish_skipped();
-      return;
-    }
-    if (log_image_timestamps) {
-      timestamp_csv_logger_->recordImagePrePublish(stream_index.first, frame, getSystemNowUs(),
-                                                   getSteadyNowUs());
-    }
-    if (has_raw_image_subscriber) {
-      recordStreamStatus(stream_name_[stream_index] + "/image_raw", image_msg->header.stamp);
-    }
-    if (has_image_transport_subscriber) {
-      for (const auto &topic : compressedStreamStatusTopics(stream_index)) {
-        if (has_explicit_compressed_publisher &&
-            topic == stream_name_[stream_index] + "/image_raw/compressed") {
-          continue;
-        }
-        if (node_->count_subscribers(resolveStreamStatusTopic(topic)) > 0) {
-          recordStreamStatus(topic, image_msg->header.stamp);
-        }
+  if (log_image_timestamps) {
+    timestamp_csv_logger_->recordImagePrePublish(stream_index.first, frame, getSystemNowUs(),
+                                                 getSteadyNowUs());
+  }
+  if (has_raw_image_subscriber) {
+    recordStreamStatus(stream_name_[stream_index] + "/image_raw", image_msg->header.stamp);
+  }
+  if (has_image_transport_subscriber) {
+    for (const auto &topic : compressedStreamStatusTopics(stream_index)) {
+      if (has_explicit_compressed_publisher &&
+          topic == stream_name_[stream_index] + "/image_raw/compressed") {
+        continue;
+      }
+      if (node_->count_subscribers(resolveStreamStatusTopic(topic)) > 0) {
+        recordStreamStatus(topic, image_msg->header.stamp);
       }
     }
-    image_publishers_[stream_index]->publish(std::move(image_msg));
   }
+  image_publishers_[stream_index]->publish(std::move(image_msg));
 }
 
 bool OBCameraNode::hasPassthroughCompressedImageSubscriber(

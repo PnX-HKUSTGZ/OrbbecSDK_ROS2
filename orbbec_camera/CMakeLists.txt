@@ -459,6 +459,10 @@ if(BUILD_TESTING)
     target_link_directories(image_publisher_passthrough_test PRIVATE ${ORBBEC_LIBS_DIR})
     target_link_libraries(image_publisher_passthrough_test ${PROJECT_NAME})
 
+    ament_add_gtest(rgbd_test test/rgbd_test.cpp)
+    target_link_directories(rgbd_test PRIVATE ${ORBBEC_LIBS_DIR})
+    target_link_libraries(rgbd_test ${PROJECT_NAME})
+
     ament_add_gtest(stream_status_test test/stream_status_test.cpp)
     target_link_directories(stream_status_test PRIVATE ${ORBBEC_LIBS_DIR})
     target_link_libraries(stream_status_test ${PROJECT_NAME})
